@@ -1,0 +1,18 @@
+{
+  "branches": ["main"],
+  "preset": "conventionalcommits",
+  "plugins": [
+    [
+      "@semantic-release/commit-analyzer",
+      {
+        "releaseRules": [
+          { "breaking": true, "release": "major" },
+          { "type": "perf", "release": false }
+        ]
+      }
+    ],
+    "./scripts/verify-major-release.mjs",
+    "@semantic-release/release-notes-generator",
+    "@semantic-release/github"
+  ]
+}

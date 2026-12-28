@@ -1,20 +1,40 @@
-on: 
-  # push:   # TODO: Uncomment this line to enable push events
-  #   branches:
-  #     - main
+# Integration tests: run the action itself on each OS (ADR 01002).
+# A pull request runs the Ubuntu legs, plus Windows or macOS when a ci:windows,
+# ci:macos, or ci:all-os label asks for them. Adding or removing a label re-runs
+# it. release.yml calls this workflow on push, which runs every OS before a
+# release is cut, as does a manual run.
+name: Integration
+
+on:
   pull_request:
-    types: [opened, reopened, synchronize]
+    types: [opened, reopened, synchronize, labeled, unlabeled]
   workflow_dispatch:
+  # all-checks is required, and in the merge queue it waits for this. The queue
+  # runs Ubuntu only, like a pull request; the release runs every OS.
+  merge_group:
+  workflow_call:
+
+# A label event for any label but ci:windows, ci:macos, or ci:all-os can't
+# change what runs: it gets
+# its own group, so it doesn't cancel the run in progress, and its jobs skip.
+concurrency:
+  group: integration-${{ github.event.pull_request.number || github.run_id }}${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && !contains(fromJSON('["ci:windows","ci:macos","ci:all-os"]'), github.event.label.name) && format('-ignored-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
 
 jobs:
-  
   pass-tests:
+    if: ${{ !((github.event.action == 'labeled' || github.event.action == 'unlabeled') && !contains(fromJSON('["ci:windows","ci:macos","ci:all-os"]'), github.event.label.name)) }}
     runs-on: ${{ matrix.os }}
     strategy:
+      # On a pull request every leg runs to the end; before a release one red leg is enough.
+      fail-fast: ${{ github.event_name != 'pull_request' }}
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON((github.event_name != 'pull_request' && github.event_name != 'merge_group' || contains(github.event.pull_request.labels.*.name, 'ci:all-os')) && '["ubuntu-latest","windows-latest","macos-latest"]' || format('["ubuntu-latest"{0}{1}]', contains(github.event.pull_request.labels.*.name, 'ci:windows') && ',"windows-latest"' || '', contains(github.event.pull_request.labels.*.name, 'ci:macos') && ',"macos-latest"' || '')) }}
 
     name: Pass tests
+    # Called from release.yml, a job without its own permissions inherits the release token.
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - name: Run Doc Detective
@@ -25,10 +45,12 @@ jobs:
           input: ./artifacts/doc-content-inline-tests.md
 
   fail-tests:
+    if: ${{ !((github.event.action == 'labeled' || github.event.action == 'unlabeled') && !contains(fromJSON('["ci:windows","ci:macos","ci:all-os"]'), github.event.label.name)) }}
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: ${{ github.event_name != 'pull_request' }}
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON((github.event_name != 'pull_request' && github.event_name != 'merge_group' || contains(github.event.pull_request.labels.*.name, 'ci:all-os')) && '["ubuntu-latest","windows-latest","macos-latest"]' || format('["ubuntu-latest"{0}{1}]', contains(github.event.pull_request.labels.*.name, 'ci:windows') && ',"windows-latest"' || '', contains(github.event.pull_request.labels.*.name, 'ci:macos') && ',"macos-latest"' || '')) }}
     name: Fail tests
     permissions:
       contents: read
@@ -45,10 +67,74 @@ jobs:
           input: ./artifacts/doc-content-inline-tests-fail.md
           exit_on_fail: true
 
-  fail-tests-with-integrations:
+      - name: Assert the failing fixture fails the action on a failed spec
+        # A failed spec, not exit 2 (nothing tested) or a crash with no results.
+        if: steps.dd.outcome != 'failure' || !steps.dd.outputs.results || fromJSON(steps.dd.outputs.results).summary.specs.fail < 1
+        run: |
+          echo "Expected the Doc Detective step to fail because a spec in the failing fixture failed."
+          exit 1
+
+  compare-runs:
+    if: ${{ !((github.event.action == 'labeled' || github.event.action == 'unlabeled') && !contains(fromJSON('["ci:windows","ci:macos","ci:all-os"]'), github.event.label.name)) }}
+    runs-on: ubuntu-latest
+    name: Compare with an earlier run
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Doc Detective
+        uses: ./
+        id: first
+        continue-on-error: true
+        with:
+          config: ./artifacts/.doc-detective.json
+          input: ./artifacts/doc-content-inline-tests-fail.md
+
+      # Read from the `results_path` output, which names the first run's own file.
+      - name: Keep the first run's results
+        shell: bash
+        env:
+          RESULTS_PATH: ${{ steps.first.outputs.results_path }}
+        run: |
+          test -f "$RESULTS_PATH"
+          cp "$RESULTS_PATH" "$RUNNER_TEMP/first-results.json"
+
+      - name: Run Doc Detective again, comparing with the first run
+        uses: ./
+        id: second
+        continue-on-error: true
+        with:
+          config: ./artifacts/.doc-detective.json
+          input: ./artifacts/doc-content-inline-tests-fail.md
+          compare_to: ${{ runner.temp }}/first-results.json
+
+      - name: Assert the failures were already failing
+        if: steps.second.outputs.comparison == '' || fromJSON(steps.second.outputs.comparison).summary.existing < 1
+        run: |
+          echo "Expected the second run to mark its failures as already failing."
+          exit 1
+
+      - name: Run Doc Detective again, failing only on new failures
+        uses: ./
+        id: fail-on-new
+        continue-on-error: true
+        with:
+          config: ./artifacts/.doc-detective.json
+          input: ./artifacts/doc-content-inline-tests-fail.md
+          compare_to: ${{ runner.temp }}/first-results.json
+          fail_on: new
+
+      - name: Assert fail_on new passes when every failure was already failing
+        if: steps.fail-on-new.outcome != 'success'
+        run: |
+          echo "Expected the step to pass because every failure was already failing."
+          exit 1
+
+  fail-tests-with-issue-mentions:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    name: Fail tests with integrations
+    name: Fail tests with issue mentions
     permissions:
       contents: read
       issues: write
@@ -63,5 +149,40 @@ jobs:
           input: ./artifacts/doc-content-inline-tests-fail.md
           exit_on_fail: true
           create_issue_on_fail: true
-          integrations: doc-sentinel,claude
-          prompt: "Investigate the failures and suggest fixes"
+          issue_mentions: doc-sentinel,claude
+          issue_prompt: "Investigate the failures and suggest fixes"
+
+  comment-on-pr:
+    # A fork's pull request gets a read-only token, so it gets no comment.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !((github.event.action == 'labeled' || github.event.action == 'unlabeled') && !contains(fromJSON('["ci:windows","ci:macos","ci:all-os"]'), github.event.label.name))
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest]
+    name: Comment on the pull request
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run Doc Detective
+        uses: ./
+        id: dd
+        with:
+          config: ./artifacts/.doc-detective.json
+          input: ./artifacts/doc-content-inline-tests.md
+
+      - name: Assert one comment for this job and matrix leg
+        env:
+          GH_TOKEN: ${{ github.token }}
+          URL: ${{ steps.dd.outputs.comment_url }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | contains("## Doc Detective results: `comment-on-pr (ubuntu-latest)`"))) | .body | capture("run=(?<n>[0-9]+)").n')
+          test "$(echo "$runs" | grep -c .)" = 1 || { echo "Expected one comment for this job, found runs: $runs"; exit 1; }
+          # A newer run that finished first owns the comment, and this run leaves comment_url unset.
+          test -n "$URL" || test "$runs" -gt "$GITHUB_RUN_NUMBER" || { echo "Expected the action to set comment_url."; exit 1; }
